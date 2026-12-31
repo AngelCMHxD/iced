@@ -216,7 +216,7 @@ impl Cache {
         handle: &core::image::Handle,
         bounds: Size<f32>,
     ) -> Option<(&atlas::Entry, &Arc<wgpu::BindGroup>)> {
-        use crate::graphics::image::{downsample, downsample_target, load};
+        use crate::graphics::image::{downsample_premultiplied, downsample_target};
         use crate::image::raster::Memory;
 
         self.receive();
@@ -234,8 +234,14 @@ impl Cache {
             let key = (handle.id(), target.width, target.height);
 
             if !self.raster.resampled.contains_key(&key) {
-                let image = memory.host().or_else(|| load(handle).ok())?;
-                let image = downsample(&image, target);
+                let image = memory
+                    .host()
+                    .or_else(|| crate::image::raster::load_premultiplied(handle).ok())?;
+                let image = downsample_premultiplied(
+                    image.as_raw(),
+                    Size::new(image.width(), image.height()),
+                    target,
+                );
 
                 let entry = self.atlas.upload(
                     device,
@@ -606,7 +612,7 @@ mod worker {
 
                 match job {
                     Job::Load(handle) => {
-                        match crate::graphics::image::load(&handle) {
+                        match crate::image::raster::load_premultiplied(&handle) {
                             Ok(image) => self.upload(
                                 handle,
                                 image.width(),

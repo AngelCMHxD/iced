@@ -171,11 +171,12 @@ impl Cache {
                 let mut rgba = img.take();
 
                 if let Some(color) = color {
-                    rgba.chunks_exact_mut(4).for_each(|rgba| {
-                        if rgba[3] > 0 {
-                            rgba[0] = color[0];
-                            rgba[1] = color[1];
-                            rgba[2] = color[2];
+                    rgba.chunks_exact_mut(4).for_each(|px| {
+                        let a = px[3] as u16;
+                        if a > 0 {
+                            px[0] = ((color[0] as u16 * a + 127) / 255) as u8;
+                            px[1] = ((color[1] as u16 * a + 127) / 255) as u8;
+                            px[2] = ((color[2] as u16 * a + 127) / 255) as u8;
                         }
                     });
                 }

@@ -22,9 +22,24 @@ pub enum Memory {
     Error(image::Error),
 }
 
+pub fn load_premultiplied(handle: &image::Handle) -> Result<Image, image::Error> {
+    let img = graphics::image::load(handle)?;
+    let (w, h) = img.dimensions();
+    let mut raw = img.into_raw().to_vec();
+    for px in raw.chunks_exact_mut(4) {
+        let a = px[3] as u16;
+        if a < 255 {
+            px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
+            px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
+            px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
+        }
+    }
+    Ok(Image::from_raw(w, h, crate::core::Bytes::from(raw)).expect("valid RGBA image buffer"))
+}
+
 impl Memory {
     pub fn load(handle: &image::Handle) -> Self {
-        match graphics::image::load(handle) {
+        match load_premultiplied(handle) {
             Ok(image) => Self::Host(image),
             Err(error) => Self::Error(error),
         }
