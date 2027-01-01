@@ -85,12 +85,20 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     let d = uv - uv_center;
     out.uv = vec2<f32>(d.x * cos_r - d.y * sin_r, d.x * sin_r + d.y * cos_r) + uv_center;
 
-    // Snap position to the pixel grid
+    // Snap position to the pixel grid using round-half-up (`floor(x + 0.5)`)
+    // instead of WGSL `round()` (round-half-to-even), which shrinks/stretches
+    // odd-sized quads centered on `.5` pixels by 1px and drops/duplicates their
+    // center row & column.
     if bool(input.snap) {
-        out.position = round(out.position);
+        out.position = vec4<f32>(
+            floor(out.position.xy + 0.5),
+            out.position.zw,
+        );
+        let snapped_clip_min = floor(out.clip_bounds.xy + 0.5);
+        let snapped_clip_max = floor(out.clip_bounds.xy + out.clip_bounds.zw + 0.5);
         out.clip_bounds = vec4(
-            round(out.clip_bounds.xy),
-            round(out.clip_bounds.xy + out.clip_bounds.zw) - out.clip_bounds.xy,
+            snapped_clip_min,
+            snapped_clip_max - snapped_clip_min,
         );
     }
 

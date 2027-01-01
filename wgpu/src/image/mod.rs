@@ -343,7 +343,7 @@ impl State {
                             svg.opacity,
                             true,
                             atlas_entry,
-                            &mut self.nearest_instances,
+                            &mut self.linear_instances,
                         );
                     }
                 }
