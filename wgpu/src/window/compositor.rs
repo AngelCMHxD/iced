@@ -150,6 +150,9 @@ impl Compositor {
                         }
                     });
             }
+            if adapter.is_none() {
+                adapter = instance.request_adapter(&adapter_options).await.ok();
+            }
         } else if let Ok(name) = std::env::var("WGPU_ADAPTER_NAME") {
             adapter = instance
                 .enumerate_adapters(settings.backends)

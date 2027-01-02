@@ -21,7 +21,15 @@ use std::sync::Arc;
 
 pub use crate::graphics::Image;
 
-pub type Batch = Vec<Image>;
+#[derive(Debug)]
+pub struct BatchItem {
+    pub image: Image,
+    /// Unscaled logical size used to key raster/SVG caches so animated scale
+    /// transforms reuse cached GPU textures without CPU re-rasterization.
+    pub raster_size: Size,
+}
+
+pub type Batch = Vec<BatchItem>;
 
 #[derive(Debug, Clone)]
 pub struct Pipeline {
@@ -247,8 +255,9 @@ impl State {
 
         let mut atlas: Option<Arc<wgpu::BindGroup>> = None;
 
-        for image in images {
-            match &image {
+        for item in images {
+            let raster_size = item.raster_size;
+            match &item.image {
                 #[cfg(feature = "image")]
                 Image::Raster {
                     image,
@@ -261,7 +270,7 @@ impl State {
                             encoder,
                             belt,
                             &image.handle,
-                            bounds.size() * scale,
+                            raster_size * scale,
                         )
                     {
                         match atlas.as_mut() {
@@ -315,7 +324,7 @@ impl State {
                             belt,
                             &svg.handle,
                             svg.color,
-                            bounds.size(),
+                            raster_size,
                             scale,
                         )
                     {

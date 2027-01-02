@@ -26,6 +26,12 @@ pub struct Layer {
     pub text: text::Batch,
     pending_meshes: Vec<Mesh>,
     pending_text: Vec<Text>,
+    pending_text_tx: Transformation,
+}
+
+#[inline]
+fn is_scaled_tx(tx: Transformation) -> bool {
+    (tx.scale_factor() - 1.0).abs() > 0.001
 }
 
 impl Layer {
@@ -73,12 +79,29 @@ impl Layer {
         clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
+        let item_tx = if is_scaled_tx(transformation) {
+            if !self.pending_text.is_empty()
+                && self.pending_text_tx != transformation
+            {
+                self.flush_text();
+            }
+            self.pending_text_tx = transformation;
+            Transformation::IDENTITY
+        } else {
+            if !self.pending_text.is_empty()
+                && is_scaled_tx(self.pending_text_tx)
+            {
+                self.flush_text();
+            }
+            transformation
+        };
+
         let paragraph = Text::Paragraph {
             paragraph: paragraph.downgrade(),
             position,
             color,
             clip_bounds,
-            transformation,
+            transformation: item_tx,
         };
 
         self.pending_text.push(paragraph);
@@ -92,12 +115,29 @@ impl Layer {
         clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
+        let item_tx = if is_scaled_tx(transformation) {
+            if !self.pending_text.is_empty()
+                && self.pending_text_tx != transformation
+            {
+                self.flush_text();
+            }
+            self.pending_text_tx = transformation;
+            Transformation::IDENTITY
+        } else {
+            if !self.pending_text.is_empty()
+                && is_scaled_tx(self.pending_text_tx)
+            {
+                self.flush_text();
+            }
+            transformation
+        };
+
         let editor = Text::Editor {
             editor: editor.downgrade(),
             position,
             color,
             clip_bounds,
-            transformation,
+            transformation: item_tx,
         };
 
         self.pending_text.push(editor);
@@ -111,18 +151,46 @@ impl Layer {
         clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
-        let text = Text::Cached {
-            content: text.content,
-            bounds: Rectangle::new(position, text.bounds) * transformation,
-            color,
-            size: text.size * transformation.scale_factor(),
-            line_height: text.line_height.to_absolute(text.size)
-                * transformation.scale_factor(),
-            font: text.font,
-            align_x: text.align_x,
-            align_y: text.align_y,
-            shaping: text.shaping,
-            clip_bounds: clip_bounds * transformation,
+        let text = if is_scaled_tx(transformation) {
+            if !self.pending_text.is_empty()
+                && self.pending_text_tx != transformation
+            {
+                self.flush_text();
+            }
+            self.pending_text_tx = transformation;
+
+            Text::Cached {
+                content: text.content,
+                bounds: Rectangle::new(position, text.bounds),
+                color,
+                size: text.size,
+                line_height: text.line_height.to_absolute(text.size),
+                font: text.font,
+                align_x: text.align_x,
+                align_y: text.align_y,
+                shaping: text.shaping,
+                clip_bounds,
+            }
+        } else {
+            if !self.pending_text.is_empty()
+                && is_scaled_tx(self.pending_text_tx)
+            {
+                self.flush_text();
+            }
+
+            Text::Cached {
+                content: text.content,
+                bounds: Rectangle::new(position, text.bounds) * transformation,
+                color,
+                size: text.size * transformation.scale_factor(),
+                line_height: text.line_height.to_absolute(text.size)
+                    * transformation.scale_factor(),
+                font: text.font,
+                align_x: text.align_x,
+                align_y: text.align_y,
+                shaping: text.shaping,
+                clip_bounds: clip_bounds * transformation,
+            }
         };
 
         self.pending_text.push(text);
@@ -133,9 +201,26 @@ impl Layer {
         raw: graphics::text::Raw,
         transformation: Transformation,
     ) {
+        let item_tx = if is_scaled_tx(transformation) {
+            if !self.pending_text.is_empty()
+                && self.pending_text_tx != transformation
+            {
+                self.flush_text();
+            }
+            self.pending_text_tx = transformation;
+            Transformation::IDENTITY
+        } else {
+            if !self.pending_text.is_empty()
+                && is_scaled_tx(self.pending_text_tx)
+            {
+                self.flush_text();
+            }
+            transformation
+        };
+
         let raw = Text::Raw {
             raw,
-            transformation,
+            transformation: item_tx,
         };
 
         self.pending_text.push(raw);
@@ -167,17 +252,23 @@ impl Layer {
         clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
+        let scaled_bounds = bounds * transformation;
+        let raster_size = if transformation.scale_factor() > 1.5 {
+            scaled_bounds.size()
+        } else {
+            bounds.size()
+        };
         let image = Image::Raster {
             image: core::Image {
                 border_radius: image.border_radius
                     * transformation.scale_factor(),
                 ..image
             },
-            bounds: bounds * transformation,
+            bounds: scaled_bounds,
             clip_bounds: clip_bounds * transformation,
         };
 
-        self.images.push(image);
+        self.images.push(image::BatchItem { image, raster_size });
     }
 
     pub fn draw_svg(
@@ -187,13 +278,22 @@ impl Layer {
         clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
+        let scaled_bounds = bounds * transformation;
+        let raster_size = if transformation.scale_factor() > 1.5 {
+            scaled_bounds.size()
+        } else {
+            bounds.size()
+        };
         let svg = Image::Vector {
             svg,
-            bounds: bounds * transformation,
+            bounds: scaled_bounds,
             clip_bounds: clip_bounds * transformation,
         };
 
-        self.images.push(svg);
+        self.images.push(image::BatchItem {
+            image: svg,
+            raster_size,
+        });
     }
 
     pub fn draw_mesh(
@@ -292,8 +392,12 @@ impl Layer {
 
     fn flush_text(&mut self) {
         if !self.pending_text.is_empty() {
+            let transformation = std::mem::replace(
+                &mut self.pending_text_tx,
+                Transformation::IDENTITY,
+            );
             self.text.push(text::Item::Group {
-                transformation: Transformation::IDENTITY,
+                transformation,
                 text: self.pending_text.drain(..).collect(),
             });
         }
@@ -331,6 +435,7 @@ impl graphics::Layer for Layer {
         self.images.clear();
         self.pending_meshes.clear();
         self.pending_text.clear();
+        self.pending_text_tx = Transformation::IDENTITY;
     }
 
     fn start(&self) -> usize {
@@ -401,6 +506,7 @@ impl Default for Layer {
             images: image::Batch::default(),
             pending_meshes: Vec::new(),
             pending_text: Vec::new(),
+            pending_text_tx: Transformation::IDENTITY,
         }
     }
 }

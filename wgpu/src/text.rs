@@ -1,17 +1,57 @@
 use crate::core::alignment;
-use crate::core::text::Alignment;
-use crate::core::{Rectangle, Size, Transformation};
+use crate::core::text::{Alignment, Paragraph as _};
+use crate::core::{Point, Rectangle, Size, Transformation};
 use crate::graphics::cache;
 use crate::graphics::color;
 use crate::graphics::text::cache::{self as text_cache, Cache as BufferCache};
 use crate::graphics::text::{Editor, Paragraph, font_system, to_color};
 
+use bytemuck::{Pod, Zeroable};
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
+use std::mem;
 use std::sync::atomic::{self, AtomicU64};
 use std::sync::{self, Arc, RwLock};
 
 pub use crate::graphics::Text;
+
+const BLIT_SHADER: &str = r#"
+struct VertexInput {
+    @location(0) pos: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+}
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@group(0) @binding(0)
+var tex: texture_2d<f32>;
+
+@group(0) @binding(1)
+var samp: sampler;
+
+@vertex
+fn vs_main(v: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    out.position = vec4<f32>(v.pos, 0.0, 1.0);
+    out.uv = v.uv;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return textureSample(tex, samp, in.uv);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct BlitVertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+}
 
 const COLOR_MODE: cryoglyph::ColorMode = if color::GAMMA_CORRECTION {
     cryoglyph::ColorMode::Accurate
@@ -113,6 +153,7 @@ impl Storage {
         encoder: &mut wgpu::CommandEncoder,
         format: wgpu::TextureFormat,
         state: &cryoglyph::Cache,
+        swash_cache: &mut cryoglyph::SwashCache,
         cache: &Cache,
         new_transformation: Transformation,
         bounds: Rectangle,
@@ -153,6 +194,7 @@ impl Storage {
                             &mut upload.renderer,
                             &mut group.atlas,
                             &mut upload.buffer_cache,
+                            swash_cache,
                             &cache.text,
                             bounds,
                             new_transformation,
@@ -190,6 +232,7 @@ impl Storage {
                         &mut renderer,
                         &mut group.atlas,
                         &mut buffer_cache,
+                        swash_cache,
                         &cache.text,
                         bounds,
                         new_transformation,
@@ -273,6 +316,9 @@ pub struct Pipeline {
     format: wgpu::TextureFormat,
     cache: cryoglyph::Cache,
     atlas: Arc<RwLock<cryoglyph::TextAtlas>>,
+    blit_pipeline: wgpu::RenderPipeline,
+    blit_bind_group_layout: wgpu::BindGroupLayout,
+    blit_sampler: wgpu::Sampler,
 }
 
 impl Pipeline {
@@ -286,10 +332,111 @@ impl Pipeline {
             device, queue, &cache, format, COLOR_MODE,
         );
 
+        let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("iced_wgpu scaled text sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let blit_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("iced_wgpu scaled text bind group layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            multisampled: false,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            sample_type: wgpu::TextureSampleType::Float {
+                                filterable: true,
+                            },
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(
+                            wgpu::SamplerBindingType::Filtering,
+                        ),
+                        count: None,
+                    },
+                ],
+            });
+
+        let blit_shader =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("iced_wgpu scaled text blit shader"),
+                source: wgpu::ShaderSource::Wgsl(BLIT_SHADER.into()),
+            });
+
+        let blit_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("iced_wgpu scaled text pipeline layout"),
+                bind_group_layouts: &[&blit_bind_group_layout],
+                immediate_size: 0,
+            });
+
+        let blit_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("iced_wgpu scaled text blit pipeline"),
+                layout: Some(&blit_layout),
+                vertex: wgpu::VertexState {
+                    module: &blit_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: mem::size_of::<BlitVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x2,
+                                offset: 0,
+                                shader_location: 0,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x2,
+                                offset: mem::size_of::<[f32; 2]>() as u64,
+                                shader_location: 1,
+                            },
+                        ],
+                    }],
+                    compilation_options:
+                        wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &blit_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options:
+                        wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
         Pipeline {
             format,
             cache,
             atlas: Arc::new(RwLock::new(atlas)),
+            blit_pipeline,
+            blit_bind_group_layout,
+            blit_sampler,
         }
     }
 
@@ -302,17 +449,127 @@ impl Pipeline {
     }
 }
 
-#[derive(Default)]
+enum PreparedGroup {
+    Direct(usize),
+    Blit(usize),
+    Empty,
+}
+
+struct ScratchLayer {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    viewport: cryoglyph::Viewport,
+    tex_size: Size<u32>,
+    vertex_buffer: wgpu::Buffer,
+    idle_frames: u32,
+}
+
+impl ScratchLayer {
+    fn new(
+        device: &wgpu::Device,
+        pipeline: &Pipeline,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("iced_wgpu scaled text scratch"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: pipeline.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("iced_wgpu scaled text bind group"),
+            layout: &pipeline.blit_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(
+                        &pipeline.blit_sampler,
+                    ),
+                },
+            ],
+        });
+        let viewport = cryoglyph::Viewport::new(device, &pipeline.cache);
+        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("iced_wgpu scaled text quad vertices"),
+            size: (mem::size_of::<BlitVertex>() * 4) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            _texture: texture,
+            view,
+            bind_group,
+            viewport,
+            tex_size: Size::new(width, height),
+            vertex_buffer,
+            idle_frames: 0,
+        }
+    }
+
+    fn ensure_size(
+        &mut self,
+        device: &wgpu::Device,
+        pipeline: &Pipeline,
+        req_w: u32,
+        req_h: u32,
+    ) {
+        if self.tex_size.width >= req_w && self.tex_size.height >= req_h {
+            self.idle_frames = 0;
+            return;
+        }
+        let max_dim = device.limits().max_texture_dimension_2d.max(256);
+        let new_w = req_w.next_multiple_of(128).clamp(128, max_dim);
+        let new_h = req_h.next_multiple_of(128).clamp(128, max_dim);
+        *self = Self::new(device, pipeline, new_w, new_h);
+    }
+}
+
 pub struct State {
     renderers: Vec<cryoglyph::TextRenderer>,
     prepare_layer: usize,
+    prepared_groups: Vec<PreparedGroup>,
+    scratch_layers: Vec<ScratchLayer>,
+    scratch_used: usize,
+    swash_cache: cryoglyph::SwashCache,
     cache: BufferCache,
     storage: Storage,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl State {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            renderers: Vec::new(),
+            prepare_layer: 0,
+            prepared_groups: Vec::new(),
+            scratch_layers: Vec::new(),
+            scratch_used: 0,
+            swash_cache: cryoglyph::SwashCache::new(),
+            cache: BufferCache::new(),
+            storage: Storage::default(),
+        }
     }
 
     pub fn prepare(
@@ -325,8 +582,10 @@ impl State {
         batch: &Batch,
         layer_bounds: Rectangle,
         layer_transformation: Transformation,
+        screen_size: Size<u32>,
     ) {
         let mut atlas = pipeline.atlas.write().expect("Write to text atlas");
+        let vp_scale = layer_transformation.scale_factor().max(0.01);
 
         for item in batch {
             match item {
@@ -343,28 +602,187 @@ impl State {
                         ));
                     }
 
-                    let renderer = &mut self.renderers[self.prepare_layer];
-                    let result = prepare(
-                        device,
-                        queue,
-                        &viewport.0,
-                        encoder,
-                        renderer,
-                        &mut atlas,
-                        &mut self.cache,
-                        text,
-                        layer_bounds * layer_transformation,
-                        layer_transformation * *transformation,
-                    );
+                    let item_scale = transformation.scale_factor();
+                    let use_gpu_scale = (item_scale - 1.0).abs() > 0.001
+                        && item_scale > 0.01
+                        && item_scale <= 2.5
+                        && screen_size.width > 0
+                        && screen_size.height > 0;
 
-                    match result {
-                        Ok(()) => {
-                            self.prepare_layer += 1;
+                    if use_gpu_scale {
+                        let max_dim =
+                            device.limits().max_texture_dimension_2d.min(4096);
+                        let unscaled_layer =
+                            layer_bounds * transformation.inverse();
+                        let Some((ox, oy, sw, sh)) = compute_unscaled_phys_rect(
+                            text,
+                            unscaled_layer,
+                            vp_scale,
+                            max_dim,
+                        ) else {
+                            self.prepared_groups.push(PreparedGroup::Empty);
+                            continue;
+                        };
+
+                        let renderer_idx = self.prepare_layer;
+                        let renderer = &mut self.renderers[renderer_idx];
+                        let scratch_idx = self.scratch_used;
+                        if self.scratch_layers.len() <= scratch_idx {
+                            let init_w = sw.next_multiple_of(128).clamp(128, max_dim);
+                            let init_h = sh.next_multiple_of(128).clamp(128, max_dim);
+                            self.scratch_layers.push(ScratchLayer::new(
+                                device, pipeline, init_w, init_h,
+                            ));
+                        } else {
+                            self.scratch_layers[scratch_idx]
+                                .ensure_size(device, pipeline, sw, sh);
                         }
-                        Err(cryoglyph::PrepareError::AtlasFull) => {
-                            // If the atlas cannot grow, then all bets are off.
-                            // Instead of panicking, we will just pray that the result
-                            // will be somewhat readable...
+                        let scratch = &mut self.scratch_layers[scratch_idx];
+                        scratch.viewport.update(
+                            queue,
+                            cryoglyph::Resolution {
+                                width: scratch.tex_size.width,
+                                height: scratch.tex_size.height,
+                            },
+                        );
+
+                        let scratch_tx = Transformation::translate(
+                            -(ox as f32),
+                            -(oy as f32),
+                        ) * Transformation::scale(vp_scale);
+                        let scratch_bounds = Rectangle::new(
+                            Point::ORIGIN,
+                            Size::new(sw as f32, sh as f32),
+                        );
+
+                        let result = prepare(
+                            device,
+                            queue,
+                            &scratch.viewport,
+                            encoder,
+                            renderer,
+                            &mut atlas,
+                            &mut self.cache,
+                            &mut self.swash_cache,
+                            text,
+                            scratch_bounds,
+                            scratch_tx,
+                        );
+
+                        match result {
+                            Ok(()) => {
+                                {
+                                    let mut pass = encoder.begin_render_pass(
+                                        &wgpu::RenderPassDescriptor {
+                                            label: Some(
+                                                "iced_wgpu scaled text scratch pass",
+                                            ),
+                                            color_attachments: &[Some(
+                                                wgpu::RenderPassColorAttachment {
+                                                    view: &scratch.view,
+                                                    depth_slice: None,
+                                                    resolve_target: None,
+                                                    ops: wgpu::Operations {
+                                                        load: wgpu::LoadOp::Clear(
+                                                            wgpu::Color::TRANSPARENT,
+                                                        ),
+                                                        store:
+                                                            wgpu::StoreOp::Store,
+                                                    },
+                                                },
+                                            )],
+                                            depth_stencil_attachment: None,
+                                            timestamp_writes: None,
+                                            occlusion_query_set: None,
+                                            multiview_mask: None,
+                                        },
+                                    );
+                                    pass.set_scissor_rect(0, 0, sw, sh);
+                                    let _ = renderer.render(
+                                        &atlas,
+                                        &scratch.viewport,
+                                        &mut pass,
+                                    );
+                                }
+
+                                let final_tx = Transformation::scale(vp_scale)
+                                    * *transformation;
+                                let lx0 = ox as f32 / vp_scale;
+                                let ly0 = oy as f32 / vp_scale;
+                                let lx1 = (ox + sw as i32) as f32 / vp_scale;
+                                let ly1 = (oy + sh as i32) as f32 / vp_scale;
+                                let u1 = sw as f32 / scratch.tex_size.width as f32;
+                                let v1 = sh as f32 / scratch.tex_size.height as f32;
+                                let sw_f = screen_size.width as f32;
+                                let sh_f = screen_size.height as f32;
+
+                                let to_ndc = |lx: f32, ly: f32| -> [f32; 2] {
+                                    let p = Point::new(lx, ly) * final_tx;
+                                    [
+                                        2.0 * p.x / sw_f - 1.0,
+                                        1.0 - 2.0 * p.y / sh_f,
+                                    ]
+                                };
+
+                                let verts = [
+                                    BlitVertex {
+                                        pos: to_ndc(lx0, ly0),
+                                        uv: [0.0, 0.0],
+                                    },
+                                    BlitVertex {
+                                        pos: to_ndc(lx1, ly0),
+                                        uv: [u1, 0.0],
+                                    },
+                                    BlitVertex {
+                                        pos: to_ndc(lx0, ly1),
+                                        uv: [0.0, v1],
+                                    },
+                                    BlitVertex {
+                                        pos: to_ndc(lx1, ly1),
+                                        uv: [u1, v1],
+                                    },
+                                ];
+                                queue.write_buffer(
+                                    &scratch.vertex_buffer,
+                                    0,
+                                    bytemuck::cast_slice(&verts),
+                                );
+
+                                self.prepare_layer += 1;
+                                self.scratch_used += 1;
+                                self.prepared_groups
+                                    .push(PreparedGroup::Blit(scratch_idx));
+                            }
+                            Err(cryoglyph::PrepareError::AtlasFull) => {
+                                self.prepared_groups.push(PreparedGroup::Empty);
+                            }
+                        }
+                    } else {
+                        let renderer_idx = self.prepare_layer;
+                        let renderer = &mut self.renderers[renderer_idx];
+                        let result = prepare(
+                            device,
+                            queue,
+                            &viewport.0,
+                            encoder,
+                            renderer,
+                            &mut atlas,
+                            &mut self.cache,
+                            &mut self.swash_cache,
+                            text,
+                            layer_bounds * layer_transformation,
+                            layer_transformation * *transformation,
+                        );
+
+                        match result {
+                            Ok(()) => {
+                                self.prepare_layer += 1;
+                                self.prepared_groups
+                                    .push(PreparedGroup::Direct(renderer_idx));
+                            }
+                            Err(cryoglyph::PrepareError::AtlasFull) => {
+                                self.prepared_groups.push(PreparedGroup::Empty);
+                            }
                         }
                     }
                 }
@@ -379,6 +797,7 @@ impl State {
                         encoder,
                         pipeline.format,
                         &pipeline.cache,
+                        &mut self.swash_cache,
                         cache,
                         layer_transformation * *transformation,
                         layer_bounds * layer_transformation,
@@ -410,11 +829,34 @@ impl State {
         for item in batch {
             match item {
                 Item::Group { .. } => {
-                    let renderer = &self.renderers[start + layer_count];
-
-                    renderer
-                        .render(&atlas, &viewport.0, render_pass)
-                        .expect("Render text");
+                    if let Some(prepared) =
+                        self.prepared_groups.get(start + layer_count)
+                    {
+                        match *prepared {
+                            PreparedGroup::Direct(r_idx) => {
+                                let renderer = &self.renderers[r_idx];
+                                renderer
+                                    .render(&atlas, &viewport.0, render_pass)
+                                    .expect("Render text");
+                            }
+                            PreparedGroup::Blit(s_idx) => {
+                                let scratch = &self.scratch_layers[s_idx];
+                                render_pass
+                                    .set_pipeline(&pipeline.blit_pipeline);
+                                render_pass.set_bind_group(
+                                    0,
+                                    &scratch.bind_group,
+                                    &[],
+                                );
+                                render_pass.set_vertex_buffer(
+                                    0,
+                                    scratch.vertex_buffer.slice(..),
+                                );
+                                render_pass.draw(0..4, 0..1);
+                            }
+                            PreparedGroup::Empty => {}
+                        }
+                    }
 
                     layer_count += 1;
                 }
@@ -436,8 +878,145 @@ impl State {
         self.cache.trim();
         self.storage.trim();
 
+        for scratch in self.scratch_layers.iter_mut().skip(self.scratch_used) {
+            scratch.idle_frames = scratch.idle_frames.saturating_add(1);
+        }
+        while self
+            .scratch_layers
+            .last()
+            .is_some_and(|s| s.idle_frames > 120)
+        {
+            let _ = self.scratch_layers.pop();
+        }
+
         self.prepare_layer = 0;
+        self.scratch_used = 0;
+        self.prepared_groups.clear();
     }
+}
+
+fn compute_unscaled_phys_rect(
+    sections: &[Text],
+    unscaled_layer_bounds: Rectangle,
+    vp_scale: f32,
+    max_dim: u32,
+) -> Option<(i32, i32, u32, u32)> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    let mut include = |r: Rectangle| {
+        if r.width > 0.0
+            && r.height > 0.0
+            && r.x.is_finite()
+            && r.y.is_finite()
+            && r.width.is_finite()
+            && r.height.is_finite()
+        {
+            min_x = min_x.min(r.x);
+            min_y = min_y.min(r.y);
+            max_x = max_x.max(r.x + r.width);
+            max_y = max_y.max(r.y + r.height);
+        }
+    };
+
+    for section in sections {
+        match section {
+            Text::Paragraph {
+                paragraph,
+                position,
+                clip_bounds,
+                transformation,
+                ..
+            } => {
+                if let Some(p) = paragraph.upgrade() {
+                    let min_b = p.min_bounds();
+                    let (bw, bh) = p.buffer().size();
+                    let w = bw.unwrap_or(min_b.width).max(min_b.width);
+                    let h = bh.unwrap_or(min_b.height).max(min_b.height);
+                    let content =
+                        Rectangle::new(*position, Size::new(w, h)) * *transformation;
+                    let clip = *clip_bounds * *transformation;
+                    if let Some(r) = content.intersection(&clip) {
+                        include(r);
+                    }
+                }
+            }
+            Text::Editor {
+                editor,
+                position,
+                clip_bounds,
+                transformation,
+                ..
+            } => {
+                if let Some(e) = editor.upgrade() {
+                    let (bw, bh) = e.buffer().size();
+                    let content = Rectangle::new(
+                        *position,
+                        Size::new(bw.unwrap_or(2048.0), bh.unwrap_or(2048.0)),
+                    ) * *transformation;
+                    let clip = *clip_bounds * *transformation;
+                    if let Some(r) = content.intersection(&clip) {
+                        include(r);
+                    }
+                }
+            }
+            Text::Cached {
+                bounds,
+                clip_bounds,
+                ..
+            } => {
+                let w = bounds.width.min(4096.0);
+                let h = bounds.height.min(4096.0);
+                let approx = Rectangle::new(
+                    Point::new(bounds.x - w, bounds.y - h),
+                    Size::new(w * 2.0, h * 2.0),
+                );
+                if let Some(r) = approx.intersection(clip_bounds) {
+                    include(r);
+                }
+            }
+            Text::Raw {
+                raw,
+                transformation,
+            } => {
+                include(raw.clip_bounds * *transformation);
+            }
+        }
+    }
+
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return None;
+    }
+
+    // Pad slightly for ascenders, descenders, and color emoji overhang.
+    let padded = Rectangle::new(
+        Point::new(min_x - 16.0, min_y - 16.0),
+        Size::new((max_x - min_x) + 32.0, (max_y - min_y) + 32.0),
+    );
+    let layer_clip = Rectangle::new(
+        Point::new(
+            unscaled_layer_bounds.x - 4.0,
+            unscaled_layer_bounds.y - 4.0,
+        ),
+        Size::new(
+            unscaled_layer_bounds.width + 8.0,
+            unscaled_layer_bounds.height + 8.0,
+        ),
+    );
+    let final_logical = padded.intersection(&layer_clip)?;
+
+    let ox = (final_logical.x * vp_scale).floor() as i32;
+    let oy = (final_logical.y * vp_scale).floor() as i32;
+    let x1 = ((final_logical.x + final_logical.width) * vp_scale).ceil() as i32;
+    let y1 = ((final_logical.y + final_logical.height) * vp_scale).ceil() as i32;
+    let sw = (x1 - ox).max(0) as u32;
+    let sh = (y1 - oy).max(0) as u32;
+    if sw == 0 || sh == 0 || sw > max_dim || sh > max_dim {
+        return None;
+    }
+    Some((ox, oy, sw, sh))
 }
 
 fn prepare(
@@ -448,6 +1027,7 @@ fn prepare(
     renderer: &mut cryoglyph::TextRenderer,
     atlas: &mut cryoglyph::TextAtlas,
     buffer_cache: &mut BufferCache,
+    swash_cache: &mut cryoglyph::SwashCache,
     sections: &[Text],
     layer_bounds: Rectangle,
     layer_transformation: Transformation,
@@ -643,6 +1223,6 @@ fn prepare(
         atlas,
         viewport,
         text_areas,
-        &mut cryoglyph::SwashCache::new(),
+        swash_cache,
     )
 }

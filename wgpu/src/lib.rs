@@ -410,6 +410,7 @@ impl Renderer {
                     &layer.text,
                     layer.bounds,
                     Transformation::scale(scale_factor as f32),
+                    viewport.physical_size(),
                 );
 
                 prepare_span.finish();
